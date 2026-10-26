@@ -7,7 +7,7 @@
 const int LOADCELL_DOUT_PIN = 4; 
 const int LOADCELL_SCK_PIN = 1;  // *Reminder: Consider moving this from Pin 1 later!
 
-const int servoPin = 5; // *Note: If you actually hook up the servo later, you will need to change this pin since the encoder is using 5 now.
+const int servoPin = 8; 
 
 Servo honeyValve;
 TFT_eSPI tft = TFT_eSPI(); 
@@ -213,11 +213,10 @@ void setup() {
   ESP32PWM::allocateTimer(3);
   
   honeyValve.setPeriodHertz(50); 
+  honeyValve.write(0);
   
-  // Note: Since servoPin is 5 and the encoder is using 5, 
-  // the servo attach is commented out so they don't fight during this test.
-  // honeyValve.attach(servoPin, 500, 2400); 
-  // honeyValve.write(0);
+  honeyValve.attach(servoPin, 500, 2500); 
+  
 }
 
 void loop() {
@@ -335,6 +334,18 @@ void loop() {
     char temp = Serial.read();
     if (temp == 'w') calibration_factor += 1.0;
     else if (temp == 's') calibration_factor -= 1.0;
+    else if (temp == 'b') {
+      honeyValve.write(0);   // Zavřeno
+      Serial.println("SERVO -> 0 stupnu");
+    }
+    else if (temp == 'n') {
+      honeyValve.write(40);  // Jemné dávkování (pootevřeno)
+      Serial.println("SERVO -> 40 stupnu");
+    }
+    else if (temp == 'm') {
+      honeyValve.write(90);  // Plně otevřeno
+      Serial.println("SERVO -> 90 stupnu");
+    }
     else if (temp == 't') { 
       current_state = STATE_TARING; 
     }
