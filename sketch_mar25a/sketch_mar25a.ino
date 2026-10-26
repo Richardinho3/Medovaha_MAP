@@ -2,7 +2,7 @@
 #include <SPI.h>
 #include <TFT_eSPI.h>
 #include <ESP32Servo.h> 
-#include <ESP32Encoder.h> // --- ADDED ENCODER LIBRARY ---
+#include <ESP32Encoder.h> // --- ADDED ENCODER LIBRARY ----
 
 const int LOADCELL_DOUT_PIN = 4; 
 const int LOADCELL_SCK_PIN = 1;  // *Reminder: Consider moving this from Pin 1 later!
