@@ -2,8 +2,7 @@
 #include <SPI.h>
 #include <TFT_eSPI.h>
 #include <ESP32Servo.h> 
-#include <ESP32Encoder.h> // --- ADDED ENCODER LIBRARY ----
-
+#include <ESP32Encoder.h> 
 const int LOADCELL_DOUT_PIN = 4; 
 const int LOADCELL_SCK_PIN = 1;  // *Reminder: Consider moving this from Pin 1 later!
 
@@ -213,9 +212,10 @@ void setup() {
   ESP32PWM::allocateTimer(3);
   
   honeyValve.setPeriodHertz(50); 
-  honeyValve.write(0);
+  
   
   honeyValve.attach(servoPin, 500, 2500); 
+  honeyValve.write(0);
   
 }
 
@@ -246,7 +246,8 @@ void loop() {
 
     Serial.print("Weight: "); Serial.print(current_weight, 1);
     Serial.print(" g   ... Total: "); Serial.print(raw_total_weight, 1);
-    Serial.print(" g   ... State: "); Serial.println(current_state);
+    Serial.print(" g   ... State: "); Serial.print(current_state); 
+    Serial.print("     ... Calibration factor: "); Serial.println(calibration_factor);
 
     // --- STATE MACHINE MANAGEMENT ---
     
