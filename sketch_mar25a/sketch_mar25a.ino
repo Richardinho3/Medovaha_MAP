@@ -4,7 +4,7 @@
 #include <ESP32Servo.h> 
 #include <ESP32Encoder.h> 
 const int LOADCELL_DOUT_PIN = 4; 
-const int LOADCELL_SCK_PIN = 1;  // *Reminder: Consider moving this from Pin 1 later!
+const int LOADCELL_SCK_PIN = 1;  
 
 const int servoPin = 8; 
 
@@ -20,6 +20,22 @@ const int ENCODER_SW = 7;
 long startup_baseline = 0;
 long tare_offset = 0;
 float calibration_factor = 1035.0; 
+
+// --- PARAMETRY STÁČECÍHO ALGORITMU ---
+static const float TARGET_WEIGHT = 1000.0; // Cílová gramáž ve sklenici (pevně v kódu)
+static const float JAR_WEIGHT = 150.0;
+static const float FINE_WINDOW   = 80.0;   // Kolik gramů před koncem začít přivírat
+static float drip_correction     = 15.0;   // Předstih zavření (med ve vzduchu), sám se upravuje
+
+static const int SERVO_CLOSED = 0;         // Úhel: plně zavřeno
+static const int SERVO_FINE   = 25;        // Úhel: minimální škvíra, kdy med ještě teče
+static const int SERVO_MAX    = 45;        // Úhel: plně otevřeno
+
+bool pouring_finished = false;             // Příznak, že už bylo zavřeno a čeká se na odebrání
+bool correction_done = false;              // Příznak, že autokorekce už pro tuto sklenici proběhla
+unsigned long close_timestamp = 0;         // Čas uzavření klapky pro měření dokapání
+
+
 
 int previous_fill_y = 198; 
 float previous_needle_weight = -999.0; 
@@ -172,6 +188,50 @@ void drawJarLine(int y, bool erase) {
   }
 }
 
+void runPouringAlgorithm(float current_weight) {
+  // Hmotnost, při které se klapka úplně zavře (cíl mínus med na cestě vzduchem)
+  float cutoff_weight = TARGET_WEIGHT - drip_correction;
+  // Hmotnost, při které končí plný proud a začíná plynulé přivírání
+  float fine_start_weight = cutoff_weight - FINE_WINDOW;
+
+  // FÁZE 1: Plnění (dokud nebylo uzavřeno)
+  if (!pouring_finished) {
+    
+    // A) Dosažena vypínací hmotnost -> ZAVŘÍT
+    if (current_weight >= cutoff_weight) {
+      honeyValve.write(SERVO_CLOSED);
+      pouring_finished = true;
+      close_timestamp = millis(); // Spustit odpočet pro dokapání
+    }
+    // B) Jsme v pásmu jemného dovažování (posledních 80 g) -> PLYNULE PŘIVÍRAT
+    else if (current_weight >= fine_start_weight) {
+      float remaining = cutoff_weight - current_weight;
+      float ratio = remaining / FINE_WINDOW; // Klesá lineárně z 1.0 na 0.0
+      
+      // Přepočet úhlu mezi SERVO_MAX (90°) a SERVO_FINE (35°)
+      int angle = SERVO_FINE + (int)(ratio * (SERVO_MAX - SERVO_FINE));
+      honeyValve.write(angle);
+    }
+    // C) Jsme daleko od cíle -> NAPLNO OTEVŘENO
+    else {
+      honeyValve.write(SERVO_MAX);
+    }
+  }
+  
+  // FÁZE 2: Samoučící korekce po uzavření (počká 2.5 s na dokapání medu do sklenice)
+  else if (!correction_done && (millis() - close_timestamp >= 2500)) {
+    float error = current_weight - TARGET_WEIGHT; // + přelito, - nedolito
+    
+    // Pokud je odchylka rozumná (do 50 g), upravíme předstih pro další sklenici
+    if (abs(error) < 50.0) {
+      drip_correction += (error * 0.5); // 0.5 = tlumení, ať korekce neskáče moc prudce
+      drip_correction = constrain(drip_correction, 0.0, 60.0);
+    }
+    correction_done = true;
+  }
+}
+
+
 void setup() {
   Serial.begin(115200);
   delay(100); 
@@ -212,11 +272,8 @@ void setup() {
   ESP32PWM::allocateTimer(3);
   
   honeyValve.setPeriodHertz(50); 
-  
-  
   honeyValve.attach(servoPin, 500, 2500); 
-  honeyValve.write(0);
-  
+  honeyValve.write(0); 
 }
 
 void loop() {
@@ -237,6 +294,13 @@ void loop() {
     if (digitalRead(ENCODER_SW) == LOW) {
       encoder.setCount(0); // Reset dial to 0
       fake_weight_offset = 0.0;
+      if (current_state == STATE_POURING) {
+        raw_total_weight = 0.0; // Vynutí návrat do STATE_EMPTY
+      }
+    } else if (current_state == STATE_POURING && raw_total_weight < 15.0) {
+      // Pokud na váze neleží reálná sklenice, držíme virtuální váhu sklenice 220g,
+      // abychom mohli enkodérem naklikat med od 0 do 1000g bez vyhození do STATE_EMPTY
+      raw_total_weight += JAR_WEIGHT + 20; 
     }
 
     // Add the fake weight into the real variables before the screen processes them
@@ -263,7 +327,7 @@ void loop() {
         previous_needle_weight = current_weight;
       }
 
-      if (current_weight > 200.0) {
+      if (current_weight > JAR_WEIGHT) {
         current_state = STATE_TARING;
       }
     }
@@ -289,21 +353,24 @@ void loop() {
       
       // Auto-reset the fake weight here so the pouring starts at 0g inside the jar!
       encoder.setCount(0); 
-      
+      pouring_finished = false;
+      correction_done = false;
       current_state = STATE_POURING;
     }
     
     else if (current_state == STATE_POURING) {
+      runPouringAlgorithm(current_weight);
+
       char weightBuffer[15];
       dtostrf(current_weight, 5, 1, weightBuffer);
       strcat(weightBuffer, " g   "); 
 
-      if (current_weight >= 1000.0) tft.setTextColor(tft.color565(0, 255, 0), TFT_BLACK);
+      if (current_weight >= TARGET_WEIGHT) tft.setTextColor(tft.color565(0, 255, 0), TFT_BLACK);
       else tft.setTextColor(TFT_WHITE, TFT_BLACK);
       
       tft.drawString(weightBuffer, 140, 60, 6); 
 
-      float fill_pct = current_weight / 1000.0;
+      float fill_pct = current_weight / TARGET_WEIGHT;
       if (fill_pct < 0.0) fill_pct = 0.0;
       if (fill_pct > 1.0) fill_pct = 1.0; 
 
@@ -322,6 +389,7 @@ void loop() {
       if (raw_total_weight < 15.0) {
         tare_offset = startup_baseline;
         previous_needle_weight = -999.0;
+        honeyValve.write(SERVO_CLOSED);
         
         tft.fillRect(130, 50, 190, 40, TFT_BLACK); 
         drawScaleGraphic();
@@ -336,21 +404,27 @@ void loop() {
     if (temp == 'w') calibration_factor += 1.0;
     else if (temp == 's') calibration_factor -= 1.0;
     else if (temp == 'b') {
-      honeyValve.write(0);   // Zavřeno
-      Serial.println("SERVO -> 0 stupnu");
+      honeyValve.write(0); 
+      
+
+       
+      
     }
     else if (temp == 'n') {
-      honeyValve.write(40);  // Jemné dávkování (pootevřeno)
+      honeyValve.write(SERVO_FINE);  // Jemné dávkování (pootevřeno)
       Serial.println("SERVO -> 40 stupnu");
+      delay(350);
     }
     else if (temp == 'm') {
-      honeyValve.write(90);  // Plně otevřeno
+      honeyValve.write(SERVO_MAX);  // Plně otevřeno
       Serial.println("SERVO -> 90 stupnu");
+      delay(350);
     }
     else if (temp == 't') { 
       current_state = STATE_TARING; 
     }
     else if (temp == 'u') { 
+      honeyValve.write(SERVO_CLOSED);
       tare_offset = startup_baseline; 
       previous_needle_weight = -999.0;
       
