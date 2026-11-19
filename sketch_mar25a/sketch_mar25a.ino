@@ -23,10 +23,12 @@ float calibration_factor = 1035.0;
 
 // --- PARAMETRY STÁČECÍHO ALGORITMU ---
 static float TARGET_WEIGHT = 200.0; // Cílová gramáž ve sklenici (pevně v kódu)
+static const float FINE_RATIO       = 0.20;  // Přivírat posledních 20 % (tj. od 80 % naplnění)
+static const float FINE_MIN_GRAMS   = 40.0;  // Nikdy méně než 40 g (kvůli reakci HX711)
+static const float FINE_MAX_GRAMS   = 120.0; // Nikdy více než 120 g (kvůli rychlosti)
 static float JAR_WEIGHT = 150.0;
 static const float EMPTY_SCALE_AT_JAR_REMOVAL = 50.0; // Threshhold for the realisation that the full jar has been removed.
 
-static float FINE_WINDOW   = 80.0;   // Kolik gramů před koncem začít přivírat
 static float drip_correction     = 15.0;   // Předstih zavření (med ve vzduchu), sám se upravuje
 
 static const int SERVO_CLOSED = 0;         // Úhel: plně zavřeno
@@ -193,6 +195,7 @@ void drawJarLine(int y, bool erase) {
 }
 
 void runPouringAlgorithm(float current_weight) {
+  float FINE_WINDOW = constrain(TARGET_WEIGHT * FINE_RATIO, FINE_MIN_GRAMS, FINE_MAX_GRAMS);
   // Hmotnost, při které se klapka úplně zavře (cíl mínus med na cestě vzduchem)
   float cutoff_weight = TARGET_WEIGHT - drip_correction;
   // Hmotnost, při které končí plný proud a začíná plynulé přivírání
@@ -343,6 +346,7 @@ void loop() {
 
       tft.setTextColor(TFT_CYAN, TFT_BLACK);
       tft.drawString("TARING... ", 140, 60, 4);
+      delay(600);
       
       long sample_sum = 0; int valid_samples = 0; int attempts = 0;
       while (valid_samples < 8 && attempts < 20) {
@@ -402,6 +406,12 @@ void loop() {
         current_state = STATE_EMPTY;
       }
     }
+  }
+
+  else if (current_state == STATE_POURING) {
+    // Pokud váha během plnění přestane posílat data, okamžitě zavřít!
+    honeyValve.write(SERVO_CLOSED);
+    Serial.println("-------------------- CHYBA VAHY ---------------------");
   }
 
   // --- MANUAL COMMAND INTERRUPTS ---
