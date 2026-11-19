@@ -22,14 +22,18 @@ long tare_offset = 0;
 float calibration_factor = 1035.0; 
 
 // --- PARAMETRY STÁČECÍHO ALGORITMU ---
-static const float TARGET_WEIGHT = 1000.0; // Cílová gramáž ve sklenici (pevně v kódu)
-static const float JAR_WEIGHT = 150.0;
-static const float FINE_WINDOW   = 80.0;   // Kolik gramů před koncem začít přivírat
+static float TARGET_WEIGHT = 200.0; // Cílová gramáž ve sklenici (pevně v kódu)
+static float JAR_WEIGHT = 150.0;
+static const float EMPTY_SCALE_AT_JAR_REMOVAL = 50.0; // Threshhold for the realisation that the full jar has been removed.
+
+static float FINE_WINDOW   = 80.0;   // Kolik gramů před koncem začít přivírat
 static float drip_correction     = 15.0;   // Předstih zavření (med ve vzduchu), sám se upravuje
 
 static const int SERVO_CLOSED = 0;         // Úhel: plně zavřeno
 static const int SERVO_FINE   = 25;        // Úhel: minimální škvíra, kdy med ještě teče
 static const int SERVO_MAX    = 45;        // Úhel: plně otevřeno
+static const int SERVO_OVERRIDE = 90;        // na čištění
+
 
 bool pouring_finished = false;             // Příznak, že už bylo zavřeno a čeká se na odebrání
 bool correction_done = false;              // Příznak, že autokorekce už pro tuto sklenici proběhla
@@ -249,7 +253,9 @@ void setup() {
   drawScaleGraphic();
   tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
   tft.drawString("Current Weight:", 140, 30, 2);
-  tft.drawString("Target: 1000.0 g", 140, 130, 2);
+  char targetBuf[25];
+  snprintf(targetBuf, sizeof(targetBuf), "Target: %.1f g", TARGET_WEIGHT);
+  tft.drawString(targetBuf, 140, 130, 2);
 
   tft.drawFastHLine(0, 205, 320, TFT_DARKGREY);
   tft.setTextColor(TFT_WHITE, TFT_BLACK);
@@ -286,27 +292,27 @@ void loop() {
     
     float raw_total_weight = (float)(raw_reading - startup_baseline) / calibration_factor;
 
-    // --- ENCODER TEST INJECTION ---
-    // Multiply each click by 20.0 grams to make testing faster
-    float fake_weight_offset = encoder.getCount() * 20.0; 
+    // // --- ENCODER TEST INJECTION ---
+    // // Multiply each click by 20.0 grams to make testing faster
+    // float fake_weight_offset = encoder.getCount() * 20.0; 
     
-    // Check if the button is pressed (LOW = pressed) to clear the fake weight
-    if (digitalRead(ENCODER_SW) == LOW) {
-      encoder.setCount(0); // Reset dial to 0
-      fake_weight_offset = 0.0;
-      if (current_state == STATE_POURING) {
-        raw_total_weight = 0.0; // Vynutí návrat do STATE_EMPTY
-      }
-    } else if (current_state == STATE_POURING && raw_total_weight < 15.0) {
-      // Pokud na váze neleží reálná sklenice, držíme virtuální váhu sklenice 220g,
-      // abychom mohli enkodérem naklikat med od 0 do 1000g bez vyhození do STATE_EMPTY
-      raw_total_weight += JAR_WEIGHT + 20; 
-    }
+    // // Check if the button is pressed (LOW = pressed) to clear the fake weight
+    // if (digitalRead(ENCODER_SW) == LOW) {
+    //   encoder.setCount(0); // Reset dial to 0
+    //   fake_weight_offset = 0.0;
+    //   if (current_state == STATE_POURING) {
+    //     raw_total_weight = 0.0; // Vynutí návrat do STATE_EMPTY
+    //   }
+    // } else if (current_state == STATE_POURING && raw_total_weight < 15.0) {
+    //   // Pokud na váze neleží reálná sklenice, držíme virtuální váhu sklenice 220g,
+    //   // abychom mohli enkodérem naklikat med od 0 do 1000g bez vyhození do STATE_EMPTY
+    //   raw_total_weight += JAR_WEIGHT + 20; 
+    // }
 
-    // Add the fake weight into the real variables before the screen processes them
-    current_weight += fake_weight_offset;
-    raw_total_weight += fake_weight_offset;
-    // ------------------------------
+    // // Add the fake weight into the real variables before the screen processes them
+    // current_weight += fake_weight_offset;
+    // raw_total_weight += fake_weight_offset;
+    // // ------------------------------
 
     Serial.print("Weight: "); Serial.print(current_weight, 1);
     Serial.print(" g   ... Total: "); Serial.print(raw_total_weight, 1);
@@ -352,7 +358,7 @@ void loop() {
       previous_fill_y = 198;
       
       // Auto-reset the fake weight here so the pouring starts at 0g inside the jar!
-      encoder.setCount(0); 
+      // encoder.setCount(0); 
       pouring_finished = false;
       correction_done = false;
       current_state = STATE_POURING;
@@ -386,7 +392,7 @@ void loop() {
         previous_fill_y = target_y;
       }
 
-      if (raw_total_weight < 15.0) {
+      if (raw_total_weight < EMPTY_SCALE_AT_JAR_REMOVAL) {
         tare_offset = startup_baseline;
         previous_needle_weight = -999.0;
         honeyValve.write(SERVO_CLOSED);
@@ -424,6 +430,7 @@ void loop() {
       current_state = STATE_TARING; 
     }
     else if (temp == 'u') { 
+      Serial.println("MANUAL RESET");
       honeyValve.write(SERVO_CLOSED);
       tare_offset = startup_baseline; 
       previous_needle_weight = -999.0;
