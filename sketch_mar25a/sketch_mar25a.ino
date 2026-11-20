@@ -1,15 +1,19 @@
 #include "HX711.h"
 #include <SPI.h>
 #include <TFT_eSPI.h>
-#include <ESP32Servo.h> 
-#include <ESP32Encoder.h> 
-const int LOADCELL_DOUT_PIN = 4; 
-const int LOADCELL_SCK_PIN = 1;  
+#include <ESP32Servo.h>
+#include <ESP32Encoder.h>
 
-const int servoPin = 8; 
+#include <Preferences.h>
+Preferences prefs;
+
+const int LOADCELL_DOUT_PIN = 4;
+const int LOADCELL_SCK_PIN = 1;
+
+const int servoPin = 8;
 
 Servo honeyValve;
-TFT_eSPI tft = TFT_eSPI(); 
+TFT_eSPI tft = TFT_eSPI();
 
 // --- ENCODER SETUP ---
 ESP32Encoder encoder;
@@ -19,44 +23,47 @@ const int ENCODER_SW = 7;
 
 long startup_baseline = 0;
 long tare_offset = 0;
-float calibration_factor = 1035.0; 
+float calibration_factor = 1035.0;
 
 // --- PARAMETRY STÁČECÍHO ALGORITMU ---
-static float TARGET_WEIGHT = 200.0; // Cílová gramáž ve sklenici (pevně v kódu)
-static const float FINE_RATIO       = 0.20;  // Přivírat posledních 20 % (tj. od 80 % naplnění)
-static const float FINE_MIN_GRAMS   = 40.0;  // Nikdy méně než 40 g (kvůli reakci HX711)
-static const float FINE_MAX_GRAMS   = 120.0; // Nikdy více než 120 g (kvůli rychlosti)
-static float JAR_WEIGHT = 150.0;
-static const float EMPTY_SCALE_AT_JAR_REMOVAL = 50.0; // Threshhold for the realisation that the full jar has been removed.
+static float TARGET_WEIGHT = 200.0;         // Cílová gramáž ve sklenici (pevně v kódu)
+static const float FINE_RATIO = 0.40;       // Přivírat posledních ..%
+static const float FINE_MIN_GRAMS = 40.0;   // Nikdy méně než 40 g (kvůli reakci HX711)
+static const float FINE_MAX_GRAMS = 120.0;  // Nikdy více než 120 g (kvůli rychlosti)
+static float JAR_WEIGHT = 60.0;
+static const float EMPTY_SCALE_AT_JAR_REMOVAL = 50.0;  // Threshhold for the realisation that the full jar has been removed.
 
-static float drip_correction     = 15.0;   // Předstih zavření (med ve vzduchu), sám se upravuje
+static float drip_correction = 50.0;  // Předstih zavření (med ve vzduchu), sám se upravuje
 
-static const int SERVO_CLOSED = 0;         // Úhel: plně zavřeno
-static const int SERVO_FINE   = 25;        // Úhel: minimální škvíra, kdy med ještě teče
-static const int SERVO_MAX    = 45;        // Úhel: plně otevřeno
-static const int SERVO_OVERRIDE = 90;        // na čištění
-
-
-bool pouring_finished = false;             // Příznak, že už bylo zavřeno a čeká se na odebrání
-bool correction_done = false;              // Příznak, že autokorekce už pro tuto sklenici proběhla
-unsigned long close_timestamp = 0;         // Čas uzavření klapky pro měření dokapání
+static const int SERVO_CLOSED = 0;     // Úhel: plně zavřeno
+static const int SERVO_FINE = 20;      // Úhel: minimální škvíra, kdy med ještě teče
+static const int SERVO_MAX = 45;       // Úhel: plně otevřeno
+static const int SERVO_OVERRIDE = 90;  // na čištění
 
 
+bool pouring_finished = false;      // Příznak, že už bylo zavřeno a čeká se na odebrání
+bool correction_done = false;       // Příznak, že autokorekce už pro tuto sklenici proběhla
+unsigned long close_timestamp = 0;  // Čas uzavření klapky pro měření dokapání
 
-int previous_fill_y = 198; 
-float previous_needle_weight = -999.0; 
+
+
+int previous_fill_y = 198;
+float previous_needle_weight = -999.0;
 
 // --- STATE MACHINE ---
-enum ScaleState { STATE_EMPTY, STATE_TARING, STATE_POURING };
+enum ScaleState { STATE_EMPTY,
+                  STATE_TARING,
+                  STATE_POURING,
+                  STATE_PAUSED };
 ScaleState current_state = STATE_EMPTY;
 
 // --- CUSTOM 16-BIT COLORS ---
-#define HONEY_DARK  tft.color565(180, 100, 0)   
-#define HONEY_MID   tft.color565(240, 160, 0)   
-#define HONEY_LIGHT tft.color565(255, 210, 50)  
-#define GOLD_LID    tft.color565(210, 170, 50)
-#define GLASS_EDGE  tft.color565(150, 150, 170) 
-#define NEEDLE_RED  tft.color565(255, 0, 0)
+#define HONEY_DARK tft.color565(180, 100, 0)
+#define HONEY_MID tft.color565(240, 160, 0)
+#define HONEY_LIGHT tft.color565(255, 210, 50)
+#define GOLD_LID tft.color565(210, 170, 50)
+#define GLASS_EDGE tft.color565(150, 150, 170)
+#define NEEDLE_RED tft.color565(255, 0, 0)
 
 long read_hx711_software_timed() {
   long count = 0;
@@ -66,15 +73,15 @@ long read_hx711_software_timed() {
 
   unsigned long timeout = millis();
   while (digitalRead(LOADCELL_DOUT_PIN) == HIGH) {
-    if (millis() - timeout > 150) return 0; 
+    if (millis() - timeout > 150) return 0;
   }
 
   for (int i = 0; i < 24; i++) {
     digitalWrite(LOADCELL_SCK_PIN, HIGH);
-    delayMicroseconds(1); 
+    delayMicroseconds(1);
     count = count << 1;
     digitalWrite(LOADCELL_SCK_PIN, LOW);
-    delayMicroseconds(1); 
+    delayMicroseconds(1);
     if (digitalRead(LOADCELL_DOUT_PIN)) count++;
   }
 
@@ -88,108 +95,115 @@ long read_hx711_software_timed() {
 }
 
 void drawScaleGraphic() {
-  tft.fillRect(0, 0, 130, 204, TFT_BLACK); 
-  
+  tft.fillRect(0, 0, 130, 204, TFT_BLACK);
+
   // Top Weighing Pan
   tft.fillRect(30, 20, 70, 8, TFT_LIGHTGREY);
   tft.fillRect(55, 28, 20, 10, TFT_DARKGREY);
-  
-  // The Main Stand 
+
+  // The Main Stand
   tft.fillRect(45, 120, 40, 50, TFT_LIGHTGREY);
-  
+
   // Base Platform
   tft.fillRect(15, 170, 100, 12, TFT_DARKGREY);
-  
-  // Little Rubber Feet 
-  tft.fillRect(25, 182, 12, 4, TFT_LIGHTGREY); 
-  tft.fillRect(93, 182, 12, 4, TFT_LIGHTGREY); 
-  
+
+  // Little Rubber Feet
+  tft.fillRect(25, 182, 12, 4, TFT_LIGHTGREY);
+  tft.fillRect(93, 182, 12, 4, TFT_LIGHTGREY);
+
   // Round Gauge Bezel
   tft.fillCircle(65, 80, 45, TFT_WHITE);
   tft.drawCircle(65, 80, 45, TFT_DARKGREY);
   tft.drawCircle(65, 80, 43, TFT_DARKGREY);
-  
-  updateScaleNeedle(0.0); 
+
+  updateScaleNeedle(0.0);
 }
 
 void updateScaleNeedle(float weight) {
   tft.fillCircle(65, 80, 41, TFT_WHITE);
 
-  tft.drawLine(65, 39, 65, 43, TFT_BLACK);   // 12 o'clock
-  tft.drawLine(106, 80, 102, 80, TFT_BLACK); // 3 o'clock
-  tft.drawLine(24, 80, 28, 80, TFT_BLACK);   // 9 o'clock
-  tft.drawLine(86, 44, 83, 49, TFT_BLACK);   // Approx 1:30
-  tft.drawLine(44, 44, 47, 49, TFT_BLACK);   // Approx 10:30
+  tft.drawLine(65, 39, 65, 43, TFT_BLACK);    // 12 o'clock
+  tft.drawLine(106, 80, 102, 80, TFT_BLACK);  // 3 o'clock
+  tft.drawLine(24, 80, 28, 80, TFT_BLACK);    // 9 o'clock
+  tft.drawLine(86, 44, 83, 49, TFT_BLACK);    // Approx 1:30
+  tft.drawLine(44, 44, 47, 49, TFT_BLACK);    // Approx 10:30
 
   float clamped_weight = weight;
   if (clamped_weight < 0.0) clamped_weight = 0.0;
   if (clamped_weight > 200.0) clamped_weight = 200.0;
 
   float angle_deg = 225.0 + (clamped_weight / 200.0) * 90.0;
-  float angle_rad = angle_deg * 0.0174533; 
+  float angle_rad = angle_deg * 0.0174533;
 
   int needle_length = 35;
   int needle_x = 65 + (int)(cos(angle_rad) * needle_length);
   int needle_y = 80 + (int)(sin(angle_rad) * needle_length);
 
   tft.drawLine(65, 80, needle_x, needle_y, NEEDLE_RED);
-  tft.fillCircle(65, 80, 4, NEEDLE_RED); 
+  tft.fillCircle(65, 80, 4, NEEDLE_RED);
 }
 
 void drawJarOutline() {
-  tft.fillRect(10, 5, 115, 195, TFT_BLACK); 
-  
+  tft.fillRect(10, 5, 115, 195, TFT_BLACK);
+
   // Metallic Lid
-  tft.fillRect(45, 6, 50, 10, GOLD_LID); 
-  tft.drawRect(45, 6, 50, 10, HONEY_DARK); 
-  tft.drawFastHLine(45, 8, 50, TFT_WHITE); 
+  tft.fillRect(45, 6, 50, 10, GOLD_LID);
+  tft.drawRect(45, 6, 50, 10, HONEY_DARK);
+  tft.drawFastHLine(45, 8, 50, TFT_WHITE);
 
   // Glass Frame Profiles
-  tft.drawLine(49, 16, 49, 35, GLASS_EDGE); 
-  tft.drawLine(91, 16, 91, 35, GLASS_EDGE); 
-  tft.drawLine(49, 35, 19, 60, GLASS_EDGE); 
+  tft.drawLine(49, 16, 49, 35, GLASS_EDGE);
+  tft.drawLine(91, 16, 91, 35, GLASS_EDGE);
+  tft.drawLine(49, 35, 19, 60, GLASS_EDGE);
   tft.drawLine(91, 35, 121, 60, GLASS_EDGE);
-  tft.drawLine(19, 60, 19, 180, GLASS_EDGE); 
+  tft.drawLine(19, 60, 19, 180, GLASS_EDGE);
   tft.drawLine(121, 60, 121, 180, GLASS_EDGE);
-  tft.drawLine(19, 180, 34, 200, GLASS_EDGE); 
+  tft.drawLine(19, 180, 34, 200, GLASS_EDGE);
   tft.drawLine(121, 180, 106, 200, GLASS_EDGE);
 
-  tft.drawLine(50, 16, 50, 35, TFT_WHITE); 
-  tft.drawLine(90, 16, 90, 35, TFT_WHITE); 
-  tft.drawLine(50, 35, 20, 60, TFT_WHITE); 
+  tft.drawLine(50, 16, 50, 35, TFT_WHITE);
+  tft.drawLine(90, 16, 90, 35, TFT_WHITE);
+  tft.drawLine(50, 35, 20, 60, TFT_WHITE);
   tft.drawLine(90, 35, 120, 60, TFT_WHITE);
-  tft.drawLine(20, 60, 20, 180, TFT_WHITE); 
+  tft.drawLine(20, 60, 20, 180, TFT_WHITE);
   tft.drawLine(120, 60, 120, 180, TFT_WHITE);
-  tft.drawLine(20, 180, 35, 199, TFT_WHITE); 
+  tft.drawLine(20, 180, 35, 199, TFT_WHITE);
   tft.drawLine(120, 180, 105, 199, TFT_WHITE);
-  tft.drawLine(35, 199, 105, 199, TFT_WHITE); 
+  tft.drawLine(35, 199, 105, 199, TFT_WHITE);
 }
 
 void drawJarLine(int y, bool erase) {
   int x_start, width;
   if (y >= 180 && y <= 198) {
     float frac = (198 - y) / 18.0;
-    x_start = 35 - (int)(15 * frac); width = 140 - x_start * 2;
+    x_start = 35 - (int)(15 * frac);
+    width = 140 - x_start * 2;
   } else if (y >= 60 && y < 180) {
-    x_start = 20; width = 100;
+    x_start = 20;
+    width = 100;
   } else if (y >= 35 && y < 60) {
     float frac = (60 - y) / 25.0;
-    x_start = 20 + (int)(30 * frac); width = 140 - x_start * 2;
+    x_start = 20 + (int)(30 * frac);
+    width = 140 - x_start * 2;
   } else if (y >= 16 && y < 35) {
-    x_start = 50; width = 40;
+    x_start = 50;
+    width = 40;
   } else {
     return;
   }
-  
+
   if (erase) {
     tft.drawFastHLine(x_start + 1, y, width - 2, TFT_BLACK);
   } else {
     tft.drawFastHLine(x_start + 1, y, width - 2, HONEY_DARK);
-    int mid_w = width * 0.8; int mid_x = x_start + (width * 0.1);
+    int mid_w = width * 0.8;
+    int mid_x = x_start + (width * 0.1);
     tft.drawFastHLine(mid_x, y, mid_w, HONEY_MID);
-    int light_w = width * 0.4; int light_x = x_start + (width * 0.3);
+    int light_w = width * 0.4;
+    int light_x = x_start + (width * 0.3);
     tft.drawFastHLine(light_x, y, light_w, HONEY_LIGHT);
-    int reflection_w = max(2, (int)(width * 0.05)); int reflection_x = x_start + (width * 0.15);
+    int reflection_w = max(2, (int)(width * 0.05));
+    int reflection_x = x_start + (width * 0.15);
     tft.drawFastHLine(reflection_x, y, reflection_w, TFT_WHITE);
   }
 }
@@ -203,18 +217,18 @@ void runPouringAlgorithm(float current_weight) {
 
   // FÁZE 1: Plnění (dokud nebylo uzavřeno)
   if (!pouring_finished) {
-    
+
     // A) Dosažena vypínací hmotnost -> ZAVŘÍT
     if (current_weight >= cutoff_weight) {
       honeyValve.write(SERVO_CLOSED);
       pouring_finished = true;
-      close_timestamp = millis(); // Spustit odpočet pro dokapání
+      close_timestamp = millis();  // Spustit odpočet pro dokapání
     }
     // B) Jsme v pásmu jemného dovažování (posledních 80 g) -> PLYNULE PŘIVÍRAT
     else if (current_weight >= fine_start_weight) {
       float remaining = cutoff_weight - current_weight;
-      float ratio = remaining / FINE_WINDOW; // Klesá lineárně z 1.0 na 0.0
-      
+      float ratio = remaining / FINE_WINDOW;  // Klesá lineárně z 1.0 na 0.0
+
       // Přepočet úhlu mezi SERVO_MAX (90°) a SERVO_FINE (35°)
       int angle = SERVO_FINE + (int)(ratio * (SERVO_MAX - SERVO_FINE));
       honeyValve.write(angle);
@@ -224,15 +238,16 @@ void runPouringAlgorithm(float current_weight) {
       honeyValve.write(SERVO_MAX);
     }
   }
-  
-  // FÁZE 2: Samoučící korekce po uzavření (počká 2.5 s na dokapání medu do sklenice)
-  else if (!correction_done && (millis() - close_timestamp >= 2500)) {
-    float error = current_weight - TARGET_WEIGHT; // + přelito, - nedolito
-    
+
+  // FÁZE 2: Samoučící korekce po uzavření (počká 1 s na dokapání medu do sklenice)
+  else if (!correction_done && (millis() - close_timestamp >= 1000)) {
+    float error = current_weight - TARGET_WEIGHT;  // + přelito, - nedolito
+
     // Pokud je odchylka rozumná (do 50 g), upravíme předstih pro další sklenici
     if (abs(error) < 50.0) {
-      drip_correction += (error * 0.5); // 0.5 = tlumení, ať korekce neskáče moc prudce
-      drip_correction = constrain(drip_correction, 0.0, 60.0);
+      drip_correction += (error * 0.5);  // 0.5 = tlumení, ať korekce neskáče moc prudce
+      drip_correction = constrain(drip_correction, 0.0, 50.0);
+      prefs.putFloat("drip_corr", drip_correction);
     }
     correction_done = true;
   }
@@ -241,16 +256,18 @@ void runPouringAlgorithm(float current_weight) {
 
 void setup() {
   Serial.begin(115200);
-  delay(100); 
-  
+  delay(100);
+
+  prefs.begin("honey_filler", false);
+  drip_correction = prefs.getFloat("drip_corr", 50.0); //first boot
   // --- ENCODER HARDWARE INITIALIZATION ---
   ESP32Encoder::useInternalWeakPullResistors = puType::up;
   encoder.attachHalfQuad(ENCODER_DT, ENCODER_CLK);
   encoder.setCount(0);
   pinMode(ENCODER_SW, INPUT_PULLUP);
 
-  tft.init(); 
-  tft.setRotation(1); 
+  tft.init();
+  tft.setRotation(1);
   tft.fillScreen(TFT_BLACK);
 
   drawScaleGraphic();
@@ -264,14 +281,18 @@ void setup() {
   tft.setTextColor(TFT_WHITE, TFT_BLACK);
   tft.drawCentreString("t=TARE | u=UNTARE | w/s=CALIB", 160, 215, 2);
 
-  long sample_sum = 0; int valid_samples = 0;
-  for(int i = 0; i < 8; i++) {
+  long sample_sum = 0;
+  int valid_samples = 0;
+  for (int i = 0; i < 8; i++) {
     long reading = read_hx711_software_timed();
-    if(reading != 0) { sample_sum += reading; valid_samples++; }
+    if (reading != 0) {
+      sample_sum += reading;
+      valid_samples++;
+    }
     delay(20);
   }
-  if(valid_samples > 0) {
-    startup_baseline = sample_sum / valid_samples; 
+  if (valid_samples > 0) {
+    startup_baseline = sample_sum / valid_samples;
     tare_offset = startup_baseline;
   }
 
@@ -279,26 +300,26 @@ void setup() {
   ESP32PWM::allocateTimer(1);
   ESP32PWM::allocateTimer(2);
   ESP32PWM::allocateTimer(3);
-  
-  honeyValve.setPeriodHertz(50); 
-  honeyValve.attach(servoPin, 500, 2500); 
-  honeyValve.write(0); 
+
+  honeyValve.setPeriodHertz(50);
+  honeyValve.attach(servoPin, 500, 2500);
+  honeyValve.write(0);
 }
 
 void loop() {
   long raw_reading = read_hx711_software_timed();
-  
+
   if (raw_reading != 0) {
     // Standard Load Cell Calculations
     float current_weight = (float)(raw_reading - tare_offset) / calibration_factor;
     if (abs(current_weight) < 0.2) current_weight = 0.0;
-    
+
     float raw_total_weight = (float)(raw_reading - startup_baseline) / calibration_factor;
 
     // // --- ENCODER TEST INJECTION ---
     // // Multiply each click by 20.0 grams to make testing faster
-    // float fake_weight_offset = encoder.getCount() * 20.0; 
-    
+    // float fake_weight_offset = encoder.getCount() * 20.0;
+
     // // Check if the button is pressed (LOW = pressed) to clear the fake weight
     // if (digitalRead(ENCODER_SW) == LOW) {
     //   encoder.setCount(0); // Reset dial to 0
@@ -309,7 +330,7 @@ void loop() {
     // } else if (current_state == STATE_POURING && raw_total_weight < 15.0) {
     //   // Pokud na váze neleží reálná sklenice, držíme virtuální váhu sklenice 220g,
     //   // abychom mohli enkodérem naklikat med od 0 do 1000g bez vyhození do STATE_EMPTY
-    //   raw_total_weight += JAR_WEIGHT + 20; 
+    //   raw_total_weight += JAR_WEIGHT + 20;
     // }
 
     // // Add the fake weight into the real variables before the screen processes them
@@ -317,13 +338,17 @@ void loop() {
     // raw_total_weight += fake_weight_offset;
     // // ------------------------------
 
-    Serial.print("Weight: "); Serial.print(current_weight, 1);
-    Serial.print(" g   ... Total: "); Serial.print(raw_total_weight, 1);
-    Serial.print(" g   ... State: "); Serial.print(current_state); 
-    Serial.print("     ... Calibration factor: "); Serial.println(calibration_factor);
+    Serial.print("Weight: ");
+    Serial.print(current_weight, 1);
+    Serial.print(" g   ... Total: ");
+    Serial.print(raw_total_weight, 1);
+    Serial.print(" g   ... State: ");
+    Serial.print(current_state);
+    Serial.print("     ... Calibration factor: ");
+    Serial.println(calibration_factor);
 
     // --- STATE MACHINE MANAGEMENT ---
-    
+
     if (current_state == STATE_EMPTY) {
       tft.setTextColor(TFT_WHITE, TFT_BLACK);
       char weightBuffer[15];
@@ -340,51 +365,58 @@ void loop() {
         current_state = STATE_TARING;
       }
     }
-    
+
     else if (current_state == STATE_TARING) {
-      tft.fillRect(130, 50, 190, 60, TFT_BLACK); 
+      tft.fillRect(130, 50, 190, 60, TFT_BLACK);
 
       tft.setTextColor(TFT_CYAN, TFT_BLACK);
       tft.drawString("TARING... ", 140, 60, 4);
-      delay(600);
-      
-      long sample_sum = 0; int valid_samples = 0; int attempts = 0;
+      delay(1000);
+
+      long sample_sum = 0;
+      int valid_samples = 0;
+      int attempts = 0;
       while (valid_samples < 8 && attempts < 20) {
         long reading = read_hx711_software_timed();
-        if(reading != 0) { sample_sum += reading; valid_samples++; }
-        attempts++; delay(10);
+        if (reading != 0) {
+          sample_sum += reading;
+          valid_samples++;
+        }
+        attempts++;
+        delay(10);
       }
-      if(valid_samples > 0) tare_offset = sample_sum / valid_samples;
-      
-      tft.fillRect(130, 50, 190, 60, TFT_BLACK); 
-      
+      if (valid_samples > 0) tare_offset = sample_sum / valid_samples;
+
+      tft.fillRect(130, 50, 190, 60, TFT_BLACK);
+
       drawJarOutline();
       previous_fill_y = 198;
-      
+
       // Auto-reset the fake weight here so the pouring starts at 0g inside the jar!
-      // encoder.setCount(0); 
+      // encoder.setCount(0);
       pouring_finished = false;
       correction_done = false;
       current_state = STATE_POURING;
     }
-    
+
     else if (current_state == STATE_POURING) {
       runPouringAlgorithm(current_weight);
 
       char weightBuffer[15];
       dtostrf(current_weight, 5, 1, weightBuffer);
-      strcat(weightBuffer, " g   "); 
+      strcat(weightBuffer, " g   ");
 
       if (current_weight >= TARGET_WEIGHT) tft.setTextColor(tft.color565(0, 255, 0), TFT_BLACK);
       else tft.setTextColor(TFT_WHITE, TFT_BLACK);
-      
-      tft.drawString(weightBuffer, 140, 60, 6); 
+
+      tft.drawString(weightBuffer, 140, 60, 6);
 
       float fill_pct = current_weight / TARGET_WEIGHT;
       if (fill_pct < 0.0) fill_pct = 0.0;
-      if (fill_pct > 1.0) fill_pct = 1.0; 
+      if (fill_pct > 1.0) fill_pct = 1.0;
 
-      int max_y = 198; int min_y = 17;  
+      int max_y = 198;
+      int min_y = 17;
       int target_y = max_y - (int)(fill_pct * (max_y - min_y));
 
       if (target_y != previous_fill_y) {
@@ -400,8 +432,26 @@ void loop() {
         tare_offset = startup_baseline;
         previous_needle_weight = -999.0;
         honeyValve.write(SERVO_CLOSED);
-        
-        tft.fillRect(130, 50, 190, 40, TFT_BLACK); 
+
+        tft.fillRect(130, 50, 190, 40, TFT_BLACK);
+        drawScaleGraphic();
+        current_state = STATE_EMPTY;
+      }
+    }
+    else if (current_state == STATE_PAUSED) {
+      honeyValve.write(SERVO_CLOSED); // Ensure valve stays shut
+
+      tft.setTextColor(TFT_RED, TFT_BLACK);
+      char weightBuffer[15];
+      dtostrf(current_weight, 5, 1, weightBuffer);
+      strcat(weightBuffer, " g   ");
+      tft.drawString(weightBuffer, 140, 60, 6);
+
+      // Automatically return to normal operation once the jar is removed
+      if (raw_total_weight < EMPTY_SCALE_AT_JAR_REMOVAL) {
+        tare_offset = startup_baseline;
+        previous_needle_weight = -999.0;
+        tft.fillRect(130, 50, 190, 40, TFT_BLACK);
         drawScaleGraphic();
         current_state = STATE_EMPTY;
       }
@@ -420,34 +470,31 @@ void loop() {
     if (temp == 'w') calibration_factor += 1.0;
     else if (temp == 's') calibration_factor -= 1.0;
     else if (temp == 'b') {
-      honeyValve.write(0); 
-      
+      honeyValve.write(0);
 
-       
-      
-    }
-    else if (temp == 'n') {
+    } else if (temp == 'n') {
+      current_state = STATE_PAUSED;
       honeyValve.write(SERVO_FINE);  // Jemné dávkování (pootevřeno)
-      Serial.println("SERVO -> 40 stupnu");
+      
       delay(350);
-    }
-    else if (temp == 'm') {
+    } else if (temp == 'm') {
+      current_state = STATE_PAUSED;
       honeyValve.write(SERVO_MAX);  // Plně otevřeno
-      Serial.println("SERVO -> 90 stupnu");
+      
       delay(350);
-    }
-    else if (temp == 't') { 
-      current_state = STATE_TARING; 
-    }
-    else if (temp == 'u') { 
+    } else if (temp == 't') {
+      current_state = STATE_TARING;
+    } else if (temp == 'u') {
+      
       Serial.println("MANUAL RESET");
       honeyValve.write(SERVO_CLOSED);
-      tare_offset = startup_baseline; 
+      tare_offset = startup_baseline;
       previous_needle_weight = -999.0;
-      
-      tft.fillRect(130, 50, 190, 40, TFT_BLACK); 
+      current_state = STATE_PAUSED;
+
+      tft.fillRect(130, 50, 190, 40, TFT_BLACK);
       drawScaleGraphic();
-      current_state = STATE_EMPTY;
+      
     }
   }
 }
